@@ -556,6 +556,7 @@ class YouTubeCastService:
 
         self._ssdp_thread: Optional[threading.Thread] = None
         self._pairing_code_thread: Optional[threading.Thread] = None
+        self._ytdlp_proc: Optional[subprocess.Popen] = None
         self._ffmpeg_proc: Optional[subprocess.Popen] = None
         self._play_generation: int = 0
         self._running = False
@@ -630,17 +631,18 @@ class YouTubeCastService:
                 time.sleep(30)
 
     def _terminate_ffmpeg_locked(self) -> None:
-        proc = self._ffmpeg_proc
-        self._ffmpeg_proc = None
-        if proc and proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=2)
-            except Exception:
+        for attr in ("_ffmpeg_proc", "_ytdlp_proc"):
+            proc = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if proc and proc.poll() is None:
                 try:
-                    proc.kill()
+                    proc.terminate()
+                    proc.wait(timeout=2)
                 except Exception:
-                    pass
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
 
     def stop_playback(self, notify_lounge: bool = True, as_pause: bool = False) -> None:
         with self._lock:
@@ -694,6 +696,7 @@ class YouTubeCastService:
             "\r\n"
         ).encode("utf-8")
 
+        ssdp_seen: Dict[str, float] = {}
         while self._running:
             try:
                 data, addr = sock.recvfrom(2048)
@@ -703,6 +706,10 @@ class YouTubeCastService:
                     or "ssdp:all" in msg
                 ):
                     sock.sendto(response_template, addr)
+                    now_ts = time.monotonic()
+                    if now_ts - ssdp_seen.get(addr[0], 0.0) > 60.0:
+                        ssdp_seen[addr[0]] = now_ts
+                        logger.info(f"DIAL SSDP M-SEARCH 응답 전송 -> {addr[0]}:{addr[1]}")
             except socket.timeout:
                 continue
             except Exception as e:
@@ -1053,20 +1060,26 @@ class YouTubeCastService:
         try:
             import yt_dlp
 
+            use_pot = self._check_pot_server()
+            extractor_args: Dict[str, Any] = {
+                "youtube": {
+                    "player_client": ["mweb", "tv", "web_safari"] if use_pot else ["android_vr", "tv", "web"],
+                }
+            }
+            if use_pot:
+                extractor_args["youtubepot-bgutilhttp"] = {
+                    "base_url": [POT_SERVER_URL],
+                }
+                logger.info(f"yt-dlp PO Token 서버 연동 활성화 ({POT_SERVER_URL}, client=mweb/tv/web_safari)")
+
             ydl_opts: Dict[str, Any] = {
                 "format": "bestaudio[ext=m4a]/bestaudio/best",
                 "noplaylist": True,
                 "quiet": True,
                 "no_warnings": True,
                 "default_search": "ytsearch1",
+                "extractor_args": extractor_args,
             }
-            if self._check_pot_server():
-                ydl_opts["extractor_args"] = {
-                    "youtubepot-bgutilhttp": {
-                        "base_url": [POT_SERVER_URL],
-                    }
-                }
-                logger.info(f"yt-dlp PO Token 서버 연동 활성화 ({POT_SERVER_URL})")
 
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(target_url, download=False)
@@ -1080,6 +1093,7 @@ class YouTubeCastService:
                 thumbnail = info.get("thumbnail", "")
                 duration = info.get("duration") or 0
                 video_id = info.get("id", "")
+                canonical_url = info.get("webpage_url") or (f"https://www.youtube.com/watch?v={video_id}" if video_id else target_url)
 
                 if not stream_url:
                     logger.error("오디오 스트림 URL 추출 실패")
@@ -1110,8 +1124,16 @@ class YouTubeCastService:
                 }
                 self._notify_state()
 
-                logger.info(f"[{client_label}] 오디오 추출 성공: [{title}] by [{author}] (ID={video_id}, dur={duration}s)")
+                logger.info(
+                    f"[{client_label}] 오디오 추출 성공: [{title}] by [{author}] "
+                    f"(ID={video_id}, dur={duration}s, has_pot={'pot=' in stream_url})"
+                )
 
+                if self.active_session:
+                    self._send_now_playing(self.active_session)
+                    self._send_player_state(self.active_session)
+
+            def _run_ffmpeg_direct() -> tuple[int, int, List[str]]:
                 cmd = [
                     "ffmpeg",
                     "-hide_banner",
@@ -1121,9 +1143,14 @@ class YouTubeCastService:
                     "-reconnect_streamed", "1",
                     "-reconnect_delay_max", "5",
                 ]
-                ua = http_headers.get("User-Agent")
-                if ua:
-                    cmd.extend(["-user_agent", ua])
+                header_lines = []
+                for hk, hv in http_headers.items():
+                    if hk.lower() == "user-agent":
+                        cmd.extend(["-user_agent", str(hv)])
+                    else:
+                        header_lines.append(f"{hk}: {hv}")
+                if header_lines:
+                    cmd.extend(["-headers", "\r\n".join(header_lines) + "\r\n"])
                 if self.start_offset_sec > 0.5:
                     cmd.extend(["-ss", f"{self.start_offset_sec:.2f}"])
                 cmd.extend([
@@ -1135,57 +1162,132 @@ class YouTubeCastService:
                     "-ac", "2",
                     "pipe:1",
                 ])
+                with self._lock:
+                    if gen != self._play_generation or not self._running:
+                        return 0, 0, []
+                    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=65536)
+                    self._ffmpeg_proc = proc
 
-                proc = subprocess.Popen(
-                    cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    bufsize=65536,
-                )
-                self._ffmpeg_proc = proc
+                stderr_lines: List[str] = []
 
-                if self.active_session:
-                    self._send_now_playing(self.active_session)
-                    self._send_player_state(self.active_session)
+                def _drain():
+                    if not proc.stderr:
+                        return
+                    for raw in proc.stderr:
+                        txt = raw.decode("utf-8", errors="ignore").strip()
+                        if txt:
+                            stderr_lines.append(txt)
+                            if len(stderr_lines) > 15:
+                                stderr_lines.pop(0)
 
-            # stderr 비동기 수집 (블로킹 방지 + 오류 진단)
-            stderr_lines: List[str] = []
+                eth = threading.Thread(target=_drain, daemon=True)
+                eth.start()
+                chunks_sent = 0
+                if proc.stdout:
+                    while self._running and gen == self._play_generation:
+                        chunk = proc.stdout.read(8192)
+                        if not chunk:
+                            break
+                        chunks_sent += 1
+                        if self.on_audio_chunk:
+                            self.on_audio_chunk(chunk)
+                proc.wait()
+                eth.join(timeout=1.0)
+                return proc.returncode, chunks_sent, stderr_lines
 
-            def _drain_stderr():
-                if not proc.stderr:
-                    return
-                for raw in proc.stderr:
-                    txt = raw.decode("utf-8", errors="ignore").strip()
-                    if txt:
-                        stderr_lines.append(txt)
-                        if len(stderr_lines) > 15:
-                            stderr_lines.pop(0)
+            def _run_ytdlp_pipe() -> tuple[int, int, List[str]]:
+                yt_cmd = [
+                    "yt-dlp",
+                    "--no-playlist",
+                    "--quiet",
+                    "--no-warnings",
+                    "-f", "bestaudio[ext=m4a]/bestaudio/best",
+                    "-o", "-",
+                ]
+                if use_pot:
+                    yt_cmd.extend(["--extractor-args", "youtube:player_client=mweb,tv,web_safari"])
+                    yt_cmd.extend(["--extractor-args", f"youtubepot-bgutilhttp:base_url={POT_SERVER_URL}"])
+                else:
+                    yt_cmd.extend(["--extractor-args", "youtube:player_client=android_vr,tv,web"])
+                yt_cmd.append(canonical_url)
 
-            err_th = threading.Thread(target=_drain_stderr, daemon=True)
-            err_th.start()
+                ff_cmd = [
+                    "ffmpeg",
+                    "-hide_banner",
+                    "-loglevel", "warning",
+                    "-re",
+                    "-i", "pipe:0",
+                    "-vn",
+                    "-f", "s16le",
+                    "-acodec", "pcm_s16le",
+                    "-ar", "44100",
+                    "-ac", "2",
+                    "pipe:1",
+                ]
+                with self._lock:
+                    if gen != self._play_generation or not self._running:
+                        return 0, 0, []
+                    yproc = subprocess.Popen(yt_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=65536)
+                    fproc = subprocess.Popen(ff_cmd, stdin=yproc.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=65536)
+                    if yproc.stdout:
+                        yproc.stdout.close()
+                    self._ytdlp_proc = yproc
+                    self._ffmpeg_proc = fproc
 
-            if proc.stdout:
-                while self._running and gen == self._play_generation:
-                    chunk = proc.stdout.read(8192)
-                    if not chunk:
-                        break
-                    if self.on_audio_chunk:
-                        self.on_audio_chunk(chunk)
+                stderr_lines: List[str] = []
 
-            proc.wait()
-            err_th.join(timeout=1.0)
+                def _drain(stream, prefix):
+                    if not stream:
+                        return
+                    for raw in stream:
+                        txt = raw.decode("utf-8", errors="ignore").strip()
+                        if txt:
+                            stderr_lines.append(f"{prefix}{txt}")
+                            if len(stderr_lines) > 15:
+                                stderr_lines.pop(0)
+
+                t1 = threading.Thread(target=_drain, args=(yproc.stderr, "[yt-dlp] "), daemon=True)
+                t2 = threading.Thread(target=_drain, args=(fproc.stderr, "[ffmpeg] "), daemon=True)
+                t1.start()
+                t2.start()
+                chunks_sent = 0
+                if fproc.stdout:
+                    while self._running and gen == self._play_generation:
+                        chunk = fproc.stdout.read(8192)
+                        if not chunk:
+                            break
+                        chunks_sent += 1
+                        if self.on_audio_chunk:
+                            self.on_audio_chunk(chunk)
+                fproc.wait()
+                if yproc.poll() is None:
+                    try:
+                        yproc.terminate()
+                        yproc.wait(timeout=2)
+                    except Exception:
+                        yproc.kill()
+                t1.join(timeout=1.0)
+                t2.join(timeout=1.0)
+                return fproc.returncode, chunks_sent, stderr_lines
+
+            # 1차: 직통 ffmpeg(시크 지원 + 모든 헤더 전달), 0바이트 실패(403 등) 시 yt-dlp 파이프로 즉시 폴백
+            rc, chunks_sent, stderr_lines = _run_ffmpeg_direct()
+            if chunks_sent == 0 and rc != 0 and gen == self._play_generation and self._running:
+                logger.warning(f"ffmpeg 직접 스트리밍 실패(code={rc}: {' | '.join(stderr_lines[-3:])}) -> yt-dlp 파이프 모드로 자동 전환")
+                rc, chunks_sent, stderr_lines = _run_ytdlp_pipe()
 
             natural_end = False
             next_vid: Optional[str] = None
             with self._lock:
-                if gen == self._play_generation and self._ffmpeg_proc is proc:
+                if gen == self._play_generation:
                     self._ffmpeg_proc = None
-                    if proc.returncode != 0 and stderr_lines:
-                        logger.error(f"ffmpeg 비정상 종료 (code={proc.returncode}): {' | '.join(stderr_lines[-5:])}")
+                    self._ytdlp_proc = None
+                    if rc != 0 and stderr_lines:
+                        logger.error(f"오디오 디코딩 비정상 종료 (code={rc}, chunks={chunks_sent}): {' | '.join(stderr_lines[-5:])}")
                     else:
-                        logger.info(f"유튜브 오디오 스트림 재생 완료 (Exit code: {proc.returncode})")
+                        logger.info(f"유튜브 오디오 스트림 재생 완료 (Exit code: {rc}, chunks={chunks_sent})")
 
-                    if proc.returncode == 0 and self.playlist_index + 1 < len(self.playlist_ids):
+                    if rc == 0 and chunks_sent > 0 and self.playlist_index + 1 < len(self.playlist_ids):
                         self.playlist_index += 1
                         next_vid = self.playlist_ids[self.playlist_index]
                     else:
