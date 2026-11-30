@@ -399,21 +399,39 @@ async def background_audio_monitor():
 
 
 def handle_yt_state_change(meta: Dict[str, Any]):
-    """YouTube Cast 재생 종료/일시정지 시 스피커도 1초 내에 즉시 정지되도록 유도"""
-    if not meta.get("is_playing") and runtime_state["active_source"] == "YouTube":
+    """YouTube / YouTube Music Cast 재생 종료·일시정지 시 스피커도 1초 내에 즉시 정지되도록 유도"""
+    if not meta.get("is_playing") and runtime_state["active_source"] in ("YouTube", "YouTube Music"):
         # 5초 타임아웃 중 4초를 당겨서 1초 뒤 새 곡이 안 오면 즉시 정지
         runtime_state["last_audio_ts"] = min(runtime_state["last_audio_ts"], time.monotonic() - 4.0)
 
 
 def handle_yt_audio_chunk(chunk: bytes):
-    """YouTube Cast / yt-dlp에서 생성된 PCM 청크를 직접 오디오 허브로 공급"""
+    """YouTube / YouTube Music Cast에서 생성된 PCM 청크를 직접 오디오 허브로 공급"""
     is_audible = chunk.count(0) < len(chunk)
     if is_audible:
         runtime_state["last_audio_ts"] = time.monotonic()
-        runtime_state["active_source"] = "YouTube"
+        active_client = yt_service.active_session.client_name if (yt_service and yt_service.active_session) else "YouTube"
+        runtime_state["active_source"] = active_client
         _preroll_buffer.append(chunk)
         if _main_loop and _stream_subscribers:
             _main_loop.call_soon_threadsafe(_broadcast_pcm_chunk, chunk)
+
+
+async def _apply_yt_volume(volume_pct: int):
+    speakers = load_selected_speakers()
+    if not speakers:
+        return
+    level = max(0.0, min(1.0, volume_pct / 100.0))
+    await call_ha_service("media_player", "volume_set", {
+        "entity_id": speakers,
+        "volume_level": level,
+    })
+
+
+def handle_yt_volume_change(volume_pct: int):
+    """스마트폰 캐스트 볼륨 조절을 선택된 HA 스피커에 반영"""
+    if _main_loop:
+        _main_loop.call_soon_threadsafe(asyncio.create_task, _apply_yt_volume(volume_pct))
 
 
 @app.on_event("startup")
@@ -429,7 +447,7 @@ async def on_startup():
     t.start()
     asyncio.create_task(background_audio_monitor())
 
-    # 2. YouTube Cast & DIAL 서비스 시작 (직접 메모리 오디오 브로드캐스트 콜백 등록)
+    # 2. YouTube & YouTube Music Cast/DIAL 서비스 시작 (이중 세션 + 직접 메모리 브로드캐스트)
     yt_service = YouTubeCastService(
         host_ip=runtime_state["host_ip"],
         http_port=8099,
@@ -437,11 +455,12 @@ async def on_startup():
         device_uuid=DEVICE_UUID,
         on_playback_state_change=handle_yt_state_change,
         on_audio_chunk=handle_yt_audio_chunk,
+        on_volume_change=handle_yt_volume_change,
     )
     yt_service.start()
 
 
-# --- DIAL Protocol REST API Endpoints (YouTube Cast Discovery & Session) ---
+# --- DIAL Protocol REST API Endpoints (YouTube & YouTube Music Cast Discovery & Session) ---
 @app.get("/ssdp/device-desc.xml")
 async def get_device_desc():
     """스마트폰의 DIAL SSDP M-SEARCH에 응답하는 UPnP 디바이스 기술서 XML"""
@@ -452,16 +471,21 @@ async def get_device_desc():
         content=xml_content,
         media_type="application/xml",
         headers={
-            "Application-URL": f"http://{runtime_state['host_ip']}:8099/apps/",
+            "Application-URL": f"http://{runtime_state['host_ip']}:8099/apps",
             "Access-Control-Allow-Origin": "*",
         },
     )
 
 
+@app.get("/apps")
+async def get_dial_apps_root():
+    return Response(status_code=204, headers={"Access-Control-Allow-Origin": "*"})
+
+
 @app.get("/apps/YouTube")
 @app.get("/apps/YouTubeMusic")
 async def get_dial_app_status(request: Request):
-    """DIAL 표준 YouTube / YouTubeMusic 앱 상태 반환"""
+    """DIAL 표준 YouTube / YouTubeMusic 앱 상태 반환 (additionalData 생략으로 표준 POST 페어링 유도)"""
     if not yt_service:
         raise HTTPException(status_code=503, detail="Cast service initializing")
     app_name = "YouTubeMusic" if "YouTubeMusic" in request.url.path else "YouTube"
@@ -475,42 +499,44 @@ async def get_dial_app_status(request: Request):
 @app.post("/apps/YouTube")
 @app.post("/apps/YouTubeMusic")
 async def launch_dial_app(request: Request):
-    """스마트폰 YouTube / YouTube Music 앱에서 캐스트 버튼 클릭 시 앱 실행 및 페어링 수신"""
+    """스마트폰 YouTube / YouTube Music 앱에서 캐스트 버튼 클릭 시 페어링 코드 및 theme 수신"""
+    import urllib.parse
+
     body = await request.body()
     body_str = body.decode("utf-8", errors="ignore")
-    logger.info(f"DIAL 앱 실행 요청 수신 ({request.url.path}, Body: {body_str[:120]})")
+    logger.info(f"DIAL 앱 실행 요청 수신 ({request.url.path}, Body: {body_str[:300]})")
 
+    pid = "run"
     if yt_service:
-        # pairingCode 파싱
-        if "pairingCode=" in body_str:
-            import urllib.parse
-            parsed = urllib.parse.parse_qs(body_str)
-            p_code = parsed.get("pairingCode", [None])[0]
-            if p_code:
-                yt_service.register_pairing_code_from_phone(p_code)
-
-        # direct v= videoId 파싱
-        if "v=" in body_str:
-            import urllib.parse
-            parsed = urllib.parse.parse_qs(body_str)
-            vid = parsed.get("v", [None])[0]
-            if vid:
-                yt_service.play_youtube_url_or_id(vid)
+        parsed = urllib.parse.parse_qs(body_str)
+        p_code = parsed.get("pairingCode", [None])[0]
+        theme = parsed.get("theme", [None])[0]
+        if not theme:
+            theme = "m" if "YouTubeMusic" in request.url.path else "cl"
+        vid = parsed.get("v", [None])[0]
+        pid = await asyncio.to_thread(yt_service.handle_dial_launch, p_code, theme, vid)
 
     return Response(
-        status_code=201,
+        status_code=200,
         headers={
-            "Location": f"http://{runtime_state['host_ip']}:8099{request.url.path}/run",
+            "Location": f"http://{runtime_state['host_ip']}:8099{request.url.path}/{pid}",
             "Access-Control-Allow-Origin": "*",
+            "Access-Control-Expose-Headers": "Location",
         },
     )
 
 
-@app.delete("/apps/YouTube/run")
+@app.post("/apps/YouTube/dial_data")
+@app.post("/apps/YouTubeMusic/dial_data")
+async def dial_app_data():
+    return Response(status_code=501, headers={"Access-Control-Allow-Origin": "*"})
+
+
+@app.delete("/apps/YouTube/{pid}")
 @app.delete("/apps/YouTube")
-@app.delete("/apps/YouTubeMusic/run")
+@app.delete("/apps/YouTubeMusic/{pid}")
 @app.delete("/apps/YouTubeMusic")
-async def stop_dial_app():
+async def stop_dial_app(pid: str = ""):
     """스마트폰 YouTube 캐스트 세션 종료"""
     if yt_service:
         yt_service.stop_playback()
@@ -597,11 +623,11 @@ async def index_page(request: Request):
 
 @app.get("/api/status")
 async def get_status():
-    """현재 스트리밍 상태, YouTube 캐스트 정보 및 선택된 스피커 반환"""
-    yt_info = {
-        "pairing_code": yt_service.pairing_code if yt_service else "",
-        "metadata": yt_service.current_metadata if yt_service else {},
-        "is_playing": yt_service.current_metadata.get("is_playing", False) if yt_service else False,
+    """현재 스트리밍 상태, YouTube/YouTube Music 캐스트 정보 및 선택된 스피커 반환"""
+    yt_info = yt_service.get_status_dict() if yt_service else {
+        "pairing_code": "",
+        "metadata": {},
+        "is_playing": False,
     }
     return JSONResponse({
         "is_streaming": runtime_state["is_streaming"],

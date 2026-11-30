@@ -42,14 +42,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3-pip \
     && rm -rf /var/lib/apt/lists/*
 
-# 4. Python 백엔드 및 유튜브 오디오 스트리머 종속성 설치
+# 4. Python 백엔드 및 유튜브 오디오 스트리머 종속성 설치 (EJS/Deno + PO Token Provider 포함)
 RUN pip3 install --no-cache-dir --break-system-packages \
     fastapi \
     "uvicorn[standard]" \
     aiohttp \
     jinja2 \
     python-multipart \
-    yt-dlp
+    "yt-dlp[default,deno]" \
+    bgutil-ytdlp-pot-provider
 
 # 5. 필요한 런타임 디렉터리 및 권한 준비
 RUN mkdir -p /run/dbus /var/run/dbus /var/run/avahi-daemon /var/log/supervisor /data \
