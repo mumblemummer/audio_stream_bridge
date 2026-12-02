@@ -667,49 +667,125 @@ class YouTubeCastService:
             except Exception as e:
                 logger.debug(f"상태 콜백 오류: {e}")
 
-    # --- SSDP DIAL M-SEARCH 리스너 ---
+    # --- SSDP DIAL M-SEARCH 리스너 + 주기적 NOTIFY(ssdp:alive) 광고 ---
+    def _build_ssdp_notify(self, nt: str, usn: str, nts: str = "ssdp:alive") -> bytes:
+        return (
+            "NOTIFY * HTTP/1.1\r\n"
+            f"HOST: {SSDP_ADDR}:{SSDP_PORT}\r\n"
+            "CACHE-CONTROL: max-age=1800\r\n"
+            f"LOCATION: http://{self.host_ip}:{self.http_port}/ssdp/device-desc.xml\r\n"
+            f"NT: {nt}\r\n"
+            f"NTS: {nts}\r\n"
+            f"SERVER: Linux/UPnP/1.0 {BRAND}/2.2\r\n"
+            f"USN: {usn}\r\n"
+            "BOOTID.UPNP.ORG: 1\r\n"
+            "CONFIGID.UPNP.ORG: 1\r\n"
+            "\r\n"
+        ).encode("utf-8")
+
     def _ssdp_listener_worker(self) -> None:
-        logger.info("DIAL SSDP 멀티캐스트 리스너 구동 중...")
+        logger.info(f"DIAL SSDP 멀티캐스트 리스너 + NOTIFY 광고 구동 중... (IF: {self.host_ip})")
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if hasattr(socket, "SO_REUSEPORT"):
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            except Exception:
+                pass
 
         try:
             sock.bind(("", SSDP_PORT))
-            mreq = socket.inet_aton(SSDP_ADDR) + socket.inet_aton("0.0.0.0")
-            sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+            try:
+                mreq = socket.inet_aton(SSDP_ADDR) + socket.inet_aton(self.host_ip)
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+            except Exception:
+                mreq = socket.inet_aton(SSDP_ADDR) + socket.inet_aton("0.0.0.0")
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+
+            # 멀티캐스트 NOTIFY 송출 인터페이스 및 TTL=4 설정 (서브넷/VLAN 릴레이 호환)
+            try:
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(self.host_ip))
+            except Exception:
+                pass
+            try:
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 4)
+            except Exception:
+                pass
         except Exception as e:
             logger.error(f"SSDP 멀티캐스트 소켓 바인딩 실패: {e}")
             return
 
         sock.settimeout(2.0)
 
-        response_template = (
-            "HTTP/1.1 200 OK\r\n"
-            "CACHE-CONTROL: max-age=1800\r\n"
-            "EXT:\r\n"
-            f"LOCATION: http://{self.host_ip}:{self.http_port}/ssdp/device-desc.xml\r\n"
-            f"SERVER: Linux/UPnP/1.0 {BRAND}/2.2\r\n"
-            "ST: urn:dial-multiscreen-org:service:dial:1\r\n"
-            f"USN: uuid:{self.device_uuid}::urn:dial-multiscreen-org:service:dial:1\r\n"
-            "BOOTID.UPNP.ORG: 1\r\n"
-            "CONFIGID.UPNP.ORG: 1\r\n"
-            "\r\n"
-        ).encode("utf-8")
+        dial_st = "urn:dial-multiscreen-org:service:dial:1"
+        dial_usn = f"uuid:{self.device_uuid}::{dial_st}"
+        root_usn = f"uuid:{self.device_uuid}::upnp:rootdevice"
+        uuid_nt = f"uuid:{self.device_uuid}"
+
+        def _make_response(st_val: str, usn_val: str) -> bytes:
+            return (
+                "HTTP/1.1 200 OK\r\n"
+                "CACHE-CONTROL: max-age=1800\r\n"
+                "EXT:\r\n"
+                f"LOCATION: http://{self.host_ip}:{self.http_port}/ssdp/device-desc.xml\r\n"
+                f"SERVER: Linux/UPnP/1.0 {BRAND}/2.2\r\n"
+                f"ST: {st_val}\r\n"
+                f"USN: {usn_val}\r\n"
+                "BOOTID.UPNP.ORG: 1\r\n"
+                "CONFIGID.UPNP.ORG: 1\r\n"
+                "\r\n"
+            ).encode("utf-8")
+
+        resp_dial = _make_response(dial_st, dial_usn)
+        resp_root = _make_response("upnp:rootdevice", root_usn)
+        resp_uuid = _make_response(uuid_nt, uuid_nt)
+
+        notify_packets = [
+            self._build_ssdp_notify(dial_st, dial_usn, "ssdp:alive"),
+            self._build_ssdp_notify("upnp:rootdevice", root_usn, "ssdp:alive"),
+            self._build_ssdp_notify(uuid_nt, uuid_nt, "ssdp:alive"),
+        ]
+
+        def _broadcast_alive() -> None:
+            for pkt in notify_packets:
+                try:
+                    sock.sendto(pkt, (SSDP_ADDR, SSDP_PORT))
+                except Exception as ne:
+                    logger.debug(f"SSDP NOTIFY 전송 예외: {ne}")
+
+        # 기동 직후 즉시 광고 2회 송출 (LAN -> GUEST 멀티캐스트 릴레이 즉시 반영)
+        _broadcast_alive()
+        last_notify = time.monotonic() - 18.0  # 2초 뒤 1회 더 보낸 후 20초 주기 유지
+        logger.info("DIAL SSDP NOTIFY(ssdp:alive) 주기 광고 활성화 (20초 간격, TTL=4)")
 
         ssdp_seen: Dict[str, float] = {}
         while self._running:
+            now_ts = time.monotonic()
+            if now_ts - last_notify >= 20.0:
+                _broadcast_alive()
+                last_notify = now_ts
+
             try:
                 data, addr = sock.recvfrom(2048)
                 msg = data.decode("utf-8", errors="ignore")
-                if "M-SEARCH" in msg and (
-                    "urn:dial-multiscreen-org:service:dial:1" in msg
-                    or "ssdp:all" in msg
-                ):
-                    sock.sendto(response_template, addr)
-                    now_ts = time.monotonic()
-                    if now_ts - ssdp_seen.get(addr[0], 0.0) > 60.0:
-                        ssdp_seen[addr[0]] = now_ts
-                        logger.info(f"DIAL SSDP M-SEARCH 응답 전송 -> {addr[0]}:{addr[1]}")
+                msg_low = msg.lower()
+                if "m-search" in msg_low:
+                    replied = False
+                    if "urn:dial-multiscreen-org:service:dial:1" in msg_low or "ssdp:all" in msg_low:
+                        sock.sendto(resp_dial, addr)
+                        replied = True
+                    if "upnp:rootdevice" in msg_low or "ssdp:all" in msg_low:
+                        sock.sendto(resp_root, addr)
+                        replied = True
+                    if uuid_nt.lower() in msg_low:
+                        sock.sendto(resp_uuid, addr)
+                        replied = True
+
+                    if replied:
+                        throttle = 15.0 if not addr[0].startswith("192.168.1.") else 60.0
+                        if now_ts - ssdp_seen.get(addr[0], 0.0) > throttle:
+                            ssdp_seen[addr[0]] = now_ts
+                            logger.info(f"DIAL SSDP M-SEARCH 응답 전송 -> {addr[0]}:{addr[1]}")
             except socket.timeout:
                 continue
             except Exception as e:
